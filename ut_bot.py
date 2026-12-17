@@ -115,5 +115,5 @@ def main():
     write_state(last_bar)
 
 
-if name == 'main':
+if __name__ == '__main__':
     main()
