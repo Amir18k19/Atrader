@@ -60,7 +60,10 @@ def main():
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    df = df.iloc[:-1]  # drop the still-forming candle
+    if df.index.tz is None:
+        df.index = df.index.tz_localize('UTC')
+    now = pd.Timestamp.now(tz='UTC')
+    df = df[df.index + pd.Timedelta(minutes=BAR_MINUTES) <= now]
     df = ut_bot(df)
     last = df.iloc[-1]
     price = round(float(last['Close']), 5)
