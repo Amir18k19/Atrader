@@ -18,6 +18,7 @@ KEY = 1.0               # UT Bot key value
 ATR_PERIOD = 10         # UT Bot ATR period
 LOOKBACK_BARS = 16      # scan up to the last 16 closed 15m candles (4 hours)
 ENTRY_MAX_AGE_MIN = 45  # do not send entries older than this
+MIN_SCORE = 1           # 1 = send every M15 signal | 2 = at least one of H1/H4 agrees | 3 = all agree
 STATE_FILE = 'state.txt'
 TZ = 'Asia/Tehran'
 
@@ -267,9 +268,29 @@ def side_name(d):
     return 'خرید' if d == 1 else 'فروش'
 
 
-def entry_text(d, entry, sl, sl_info, tps, end):
+def mark(ok):
+    return '✅' if ok else '❌'
+
+
+def dir_word(x):
+    return 'صعودی' if x == 1 else ('نزولی' if x == -1 else 'نامشخص')
+
+
+def conf_lines(d, conf):
+    pct = round(conf['score'] / 3 * 100)
+    lines = [
+        f'📶 اعتبار سیگنال: {pct}٪',
+        f'M15 ✅ {dir_word(d)}',
+        f'H1 {mark(conf["h1"])} {dir_word(conf["h1_dir"])}',
+        f'H4 {mark(conf["h4"])} {dir_word(conf["h4_dir"])}',
+    ]
+    if conf['score'] == 1:
+        lines.append('⚠️ خلاف جهت H1 و H4')
+    return lines
+
+
+def entry_text(d, entry, sl, sl_info, tps, end, conf):
     icon = '🟢' if d == 1 else '🔴'
-    trend_word = 'صعودی' if d == 1 else 'نزولی'
     sl_dist = abs(entry - sl)
     lines = [f'{icon} سیگنال {side_name(d)} {NAME}', f'قیمت ورود: {px(entry)}']
 
@@ -301,12 +322,12 @@ def entry_text(d, entry, sl, sl_info, tps, end):
     first_rr = abs(tps[0]['price'] - entry) / sl_dist if sl_dist else 0
     if first_rr < 1:
         lines.append('⚠️ نسبت ریسک به ریوارد تارگت ۱ کمتر از ۱ است')
-    lines.append(f'تأیید: M15 و H1 و H4 هر سه {trend_word}')
+    lines += conf_lines(d, conf)
     lines.append(f'ساعت بسته‌شدن کندل: {hhmm(end)}')
     return '\n'.join(lines)
 
 
-def make_chart(d15, upto, levels, d, entry, sl, tps):
+def make_chart(d15, upto, levels, d, entry, sl, tps, pct):
     try:
         import matplotlib
         matplotlib.use('Agg')
@@ -366,7 +387,7 @@ def make_chart(d15, upto, levels, d, entry, sl, tps):
         ax.tick_params(axis='y', labelsize=7)
         ax.grid(alpha=0.15)
         side = 'BUY' if d == 1 else 'SELL'
-        ax.set_title(f'{NAME}  M15  -  {side}', fontsize=10)
+        ax.set_title(f'{NAME}  M15  -  {side}  -  score {pct}%', fontsize=10)
         fig.tight_layout()
         buf = io.BytesIO()
         fig.savefig(buf, format='png')
@@ -384,12 +405,19 @@ def result_text(trade, total):
     marks = ' '.join(
         f'{DIGITS[i]}{"✅" if h else "❌"}' for i, h in enumerate(trade['hit'])
     )
-    return (
+    text = (
         f'📊 نتیجه‌ی معامله‌ی {side_name(d)} {NAME}\n'
         f'{icon} مجموع {word}: {abs(total):.1f} پیپ\n'
         f'تارگت‌ها: {marks}\n'
         f'ورود: {px(trade["entry"])}'
     )
+    if 'score' in trade:
+        pct = round(trade['score'] / 3 * 100)
+        text += (
+            f'\nاعتبار ورود: {pct}٪ '
+            f'(M15 ✅ H1 {mark(trade["h1"])} H4 {mark(trade["h4"])})'
+        )
+    return text
 
 
 def finish_trade(trade, price, title, when):
@@ -441,9 +469,10 @@ def manage_bar(trade, row, end):
     return trade
 
 
-def open_trade(d, entry, sl, sl_info, tps, end, d15, ts, levels):
-    text = entry_text(d, entry, sl, sl_info, tps, end)
-    photo = make_chart(d15, ts, levels, d, entry, sl, tps)
+def open_trade(d, entry, sl, sl_info, tps, end, d15, ts, levels, conf):
+    text = entry_text(d, entry, sl, sl_info, tps, end, conf)
+    photo = make_chart(d15, ts, levels, d, entry, sl, tps,
+                       round(conf['score'] / 3 * 100))
     if photo:
         send_photo(photo, text)
     else:
@@ -456,6 +485,9 @@ def open_trade(d, entry, sl, sl_info, tps, end, d15, ts, levels):
         'hit': [False] * len(tps),
         'realized': 0.0,
         'time': end.isoformat(),
+        'score': conf['score'],
+        'h1': conf['h1'],
+        'h4': conf['h4'],
     }
 
 
@@ -505,18 +537,24 @@ def main():
             )
             trade = None
 
-        # entry only if H1 and H4 agree with the signal
+        # entry: every M15 signal is sent, with a score from the H1 / H4 agreement
         if trade is None:
             if now - end > pd.Timedelta(minutes=ENTRY_MAX_AGE_MIN):
                 continue
             t1 = trend1.asof(end)
             t4 = trend4.asof(end)
             atr = atr1.asof(end)
-            if t1 != d or t4 != d or pd.isna(atr):
+            if pd.isna(atr):
                 continue
+            ok1 = bool(t1 == d)
+            ok4 = bool(t4 == d)
+            score = 1 + int(ok1) + int(ok4)
+            if score < MIN_SCORE:
+                continue
+            conf = {'score': score, 'h1': ok1, 'h4': ok4, 'h1_dir': t1, 'h4_dir': t4}
             entry = float(row['Close'])
             sl, sl_info, tps = plan_trade(d, entry, float(atr), levels)
-            trade = open_trade(d, entry, sl, sl_info, tps, end, d15, ts, levels)
+            trade = open_trade(d, entry, sl, sl_info, tps, end, d15, ts, levels, conf)
 
     save_state(d15.index[-1], trade)
 
